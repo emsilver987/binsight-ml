@@ -1,46 +1,191 @@
 /*
  * BinSight lid board — Arduino Uno R3
  *
- * The XIAO classifies the item and sends one line on D6:
- *   READY
- *   SORT R metal_can 0.892 RECYCLE 5 180
- *   SORT ? cardboard 0.520 ? 5 210
- *   ERR camera
+ * Debug build. Every line this sketch prints starts with "#", so a corrupted
+ * monitor log can still be told apart from camera bytes.
  *
- * This sketch prints that decision on the Uno's Serial Monitor, the same
- * block the camera prints, and blinks the onboard LED so a live link is
- * visible even before you read the text. Servos are not driven yet.
+ *   # BOOT   once each time the Uno processor actually resets
+ *   # RX     bytes that arrived on pin 0, quoted if text, HEX if not
+ *   # LINE   one camera line, escaped, never printed raw
+ *   # STAT   once a second: uptime, reset count, supply, byte counts
+ *   # LINK   heartbeat, stage, ready, or error from the XIAO
+ *   # PONG   reply to typing ping
  *
- * Wire (no solder):
+ * The XIAO boot ROM still talks at 115200, so the first second on pin 0 is
+ * garbage (# RX HEX). The pass is a clean HB line after that.
+ *
+ * rst= climbs only when the Uno resets. Opening the Serial Monitor resets it
+ * once. If rst climbs while the monitor stays open, the Uno is resetting itself.
+ * Vcc and min are the Uno's 5 V rail in millivolts. A min well under 4700 is a sag.
+ * hint= on STAT is a first pass over those counters, not a final diagnosis.
+ * A sort sends nothing for several seconds. The quiet hint waits 20 s so
+ * that gap is not called a dead link.
+ *
+ * Power: USB cable in the XIAO and USB cable in the Uno, grounds tied.
+ * Do not connect Uno 5V or 3V3 to the XIAO until heartbeats survive camera
+ * init. D6 stays on Uno pin 0. Leave Uno pin 1 (TX) unconnected.
+ *
+ * Wire:
  *   XIAO D6  -> Uno pin 0 (RX)
  *   XIAO GND -> Uno GND
- *   XIAO 5V  <- Uno 5V     (powers the camera from the Uno's USB)
- * Leave Uno pin 1 (TX) unconnected.
  *
- * Unplug the wire from pin 0 while uploading this sketch, then plug it back.
- * Board: Arduino Uno. Serial Monitor: 115200 baud.
- *
- * Open this folder in the Arduino IDE, not the XIAO sketch folder.
+ * Unplug the wire from pin 0 while uploading, then plug it back.
+ * Board: Arduino Uno. Serial Monitor: 9600 baud.
  */
 
-const uint32_t WAIT_NOTE_MS = 2000;
+#include <EEPROM.h>
 
-char lineBuf[96];
+const uint32_t STAT_MS = 1000;
+const uint32_t QUIET_MS = 20000;  // one sort blocks the link for several seconds
+const uint8_t RING_CAP = 128;  // must be a power of two
+const uint8_t EE_MAGIC = 0xB1;
+
+// Saved before the Arduino core clears RAM. Optiboot usually clears MCUSR
+// first, so flags= is often "none"; rst= in EEPROM is the counter that remains.
+uint8_t resetFlags __attribute__((section(".noinit")));
+
+void captureResetFlags() __attribute__((naked, used, section(".init3")));
+void captureResetFlags() {
+  __asm__ __volatile__(
+      "in __tmp_reg__, %[mcusr]\n\t"
+      "sts resetFlags, __tmp_reg__\n\t"
+      "out %[mcusr], __zero_reg__\n\t"
+      :: [mcusr] "I"(_SFR_IO_ADDR(MCUSR)));
+}
+
+char lineBuf[80];
 uint8_t lineLen = 0;
-bool cameraReady = false;
-uint32_t lastWaitNote = 0;
+bool lineTrunc = false;
+uint8_t lineExtra = 0;
 
-void blinkLink() {
+char pending[80];
+bool hasPending = false;
+bool pendingTrunc = false;
+uint8_t pendingExtra = 0;
+
+char lastLine[24];
+uint8_t ring[RING_CAP];
+uint8_t ringHead = 0;
+uint8_t ringTail = 0;
+
+bool cameraReady = false;
+char lastStage[16];
+uint16_t resetCount = 0;
+uint32_t byteCount = 0;
+uint32_t weirdBytes = 0;
+uint32_t lineCount = 0;
+uint32_t ringDrops = 0;
+uint32_t missedLines = 0;
+uint32_t lastByteMs = 0;
+uint32_t lastStatMs = 0;
+uint32_t ledOffAt = 0;
+int lastVcc = 0;
+int minVcc = 6000;
+
+uint8_t vccSamples = 0;
+
+int vccFromRaw(uint16_t raw) {
+  // A glitch reading wraps a 16-bit int into nonsense like min=-232.
+  if (raw < 180 || raw > 400) return -1;
+  long mv = 1100L * 1024L / raw;
+  if (mv < 3000 || mv > 6000) return -1;
+  return (int)mv;
+}
+
+void startVcc() {
+  // Measure the bandgap against AVCC to estimate the Uno's 5 V rail.
+  ADMUX = _BV(REFS0) | _BV(MUX3) | _BV(MUX2) | _BV(MUX1);
+  ADCSRA |= _BV(ADSC);
+  while (ADCSRA & _BV(ADSC)) {
+  }
+  (void)ADC;
+  ADCSRA |= _BV(ADSC);
+  while (ADCSRA & _BV(ADSC)) {
+  }
+  int mv = vccFromRaw(ADC);
+  if (mv > 0) lastVcc = mv;
+  ADCSRA |= _BV(ADSC);
+}
+
+void sampleVcc() {
+  if (ADCSRA & _BV(ADSC)) return;
+  uint16_t raw = ADC;
+  ADCSRA |= _BV(ADSC);
+  int mv = vccFromRaw(raw);
+  if (mv < 0) return;
+  lastVcc = mv;
+  vccSamples++;
+  if (vccSamples < 8) return;
+  if (mv < minVcc) minVcc = mv;
+}
+
+void loadResetCount() {
+  if (EEPROM.read(0) != EE_MAGIC) {
+    resetCount = 1;
+  } else {
+    resetCount = EEPROM.read(1) | ((uint16_t)EEPROM.read(2) << 8);
+    if (resetCount == 0xFFFF) resetCount = 0;
+    resetCount++;
+  }
+  EEPROM.update(0, EE_MAGIC);
+  EEPROM.update(1, (uint8_t)(resetCount & 0xFF));
+  EEPROM.update(2, (uint8_t)(resetCount >> 8));
+}
+
+void printResetFlags() {
+  Serial.print(resetFlags, HEX);
+  if (resetFlags & _BV(PORF)) Serial.print(" POR");
+  if (resetFlags & _BV(EXTRF)) Serial.print(" EXT");
+  if (resetFlags & _BV(BORF)) Serial.print(" BOR");
+  if (resetFlags & _BV(WDRF)) Serial.print(" WDR");
+  if (resetFlags == 0) Serial.print(" none");
+}
+
+bool isText(uint8_t c) {
+  return c == '\t' || (c >= 32 && c < 127);
+}
+
+uint8_t ringCount() {
+  return (uint8_t)((ringHead - ringTail) & (RING_CAP - 1));
+}
+
+void ringPush(uint8_t c) {
+  uint8_t next = (uint8_t)((ringHead + 1) & (RING_CAP - 1));
+  if (next == ringTail) {
+    ringDrops++;
+    return;
+  }
+  ring[ringHead] = c;
+  ringHead = next;
+}
+
+uint8_t ringPeek(uint8_t index) {
+  return ring[(ringTail + index) & (RING_CAP - 1)];
+}
+
+uint8_t ringPop() {
+  uint8_t c = ring[ringTail];
+  ringTail = (uint8_t)((ringTail + 1) & (RING_CAP - 1));
+  return c;
+}
+
+void pulseLed() {
   digitalWrite(LED_BUILTIN, HIGH);
-  delay(40);
-  digitalWrite(LED_BUILTIN, LOW);
+  ledOffAt = millis() + 40;
+}
+
+void serviceLed() {
+  if (ledOffAt != 0 && (int32_t)(millis() - ledOffAt) >= 0) {
+    digitalWrite(LED_BUILTIN, LOW);
+    ledOffAt = 0;
+  }
 }
 
 int lidForCode(char code) {
   if (code == 'R') return 0;
   if (code == 'T') return 1;
   if (code == 'C') return 2;
-  return -1;  // S and ? keep every lid closed
+  return -1;
 }
 
 const char *streamForCode(char code) {
@@ -51,9 +196,23 @@ const char *streamForCode(char code) {
   return "Unknown";
 }
 
+void printEscaped(const char *s, uint8_t n) {
+  for (uint8_t i = 0; i < n; i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (c >= 32 && c < 127 && c != '\\') {
+      Serial.print((char)c);
+    } else {
+      Serial.print("\\x");
+      if (c < 16) Serial.print('0');
+      Serial.print(c, HEX);
+    }
+  }
+}
+
 void printSort(char code, const char *material, float confidence,
                const char *display, int frames, unsigned long msPerFrame) {
   int lid = lidForCode(code);
+  Serial.println("# SORT ok");
   Serial.println("--- sort ---");
   Serial.print("material: ");
   Serial.println(material);
@@ -79,18 +238,121 @@ void printSort(char code, const char *material, float confidence,
   Serial.println();
 }
 
-void handleLine(char *line) {
-  blinkLink();
+void printStat() {
+  if (Serial.availableForWrite() < 56) return;
+  Serial.print("# STAT t=");
+  Serial.print(millis());
+  Serial.print(" rst=");
+  Serial.print(resetCount);
+  Serial.print(" Vcc=");
+  Serial.print(lastVcc);
+  Serial.print(" min=");
+  Serial.print(minVcc);
+  Serial.print(" rx=");
+  Serial.print(byteCount);
+  Serial.print(" weird=");
+  Serial.print(weirdBytes);
+  Serial.print(" lines=");
+  Serial.print(lineCount);
+  Serial.print(" drop=");
+  Serial.print(ringDrops);
+  Serial.print(" missed=");
+  Serial.print(missedLines);
+  Serial.print(" gap=");
+  if (byteCount == 0) Serial.print(-1);
+  else Serial.print(millis() - lastByteMs);
+  Serial.print(" ready=");
+  Serial.print(cameraReady ? 1 : 0);
+  Serial.print(" stage=");
+  Serial.print(lastStage[0] ? lastStage : "-");
+  Serial.print(" tail=\"");
+  printEscaped(lastLine, (uint8_t)strlen(lastLine));
+  Serial.print("\"");
+  if (byteCount == 0) Serial.print(" hint=no_bytes_on_pin0");
+  else if ((uint32_t)(millis() - lastByteMs) > QUIET_MS) Serial.print(" hint=bytes_then_silence");
+  else if (cameraReady) Serial.print(" hint=link_up");
+  else if (byteCount > 8 && weirdBytes * 4 > byteCount) Serial.print(" hint=mostly_garbage");
+  else Serial.print(" hint=receiving");
+  Serial.println();
+}
 
+void rememberLine(const char *line, uint8_t n) {
+  uint8_t keep = n;
+  if (keep > sizeof(lastLine) - 1) keep = sizeof(lastLine) - 1;
+  memcpy(lastLine, line, keep);
+  lastLine[keep] = '\0';
+}
+
+void handleLine(char *line, bool truncated, uint8_t extra) {
+  lineCount++;
+  uint8_t n = (uint8_t)strlen(line);
+  uint8_t weird = 0;
+  for (uint8_t i = 0; i < n; i++) {
+    if (!isText((uint8_t)line[i])) weird++;
+  }
+  rememberLine(line, n);
+  pulseLed();
+
+  Serial.print("# LINE t=");
+  Serial.print(millis());
+  Serial.print(" len=");
+  Serial.print(n);
+  if (truncated) {
+    Serial.print(" trunc=");
+    Serial.print(extra);
+  }
+  Serial.print(" weird=");
+  Serial.print(weird);
+  Serial.print(" \"");
+  // Cap the echo so a binary line cannot stall the UART and drop what follows.
+  uint8_t show = n;
+  if (show > 32) show = 32;
+  printEscaped(line, show);
+  if (show < n) Serial.print("...");
+  Serial.println("\"");
+
+  if (weird > 0) return;
+
+  if (strcmp(line, "ping") == 0) {
+    Serial.println("# PONG");
+    return;
+  }
+  if (strcmp(line, "stat") == 0) {
+    printStat();
+    return;
+  }
+  if (strncmp(line, "HB ", 3) == 0) {
+    cameraReady = true;
+    Serial.print("# LINK heartbeat ");
+    Serial.println(line);
+    return;
+  }
+  if (strcmp(line, "ALIVE") == 0) {
+    cameraReady = true;
+    Serial.println("# LINK alive");
+    return;
+  }
+  if (strncmp(line, "STAGE ", 6) == 0) {
+    uint8_t copied = 0;
+    const char *name = line + 6;
+    while (name[copied] != '\0' && copied < sizeof(lastStage) - 1) {
+      lastStage[copied] = name[copied];
+      copied++;
+    }
+    lastStage[copied] = '\0';
+    Serial.print("# LINK ");
+    Serial.println(line);
+    return;
+  }
   if (strcmp(line, "READY") == 0) {
     cameraReady = true;
+    Serial.println("# LINK ready");
     Serial.println("Camera connected.");
     Serial.println();
     return;
   }
-
   if (strncmp(line, "ERR", 3) == 0) {
-    Serial.print("Camera error: ");
+    Serial.print("# LINK error ");
     Serial.println(line);
     return;
   }
@@ -106,38 +368,121 @@ void handleLine(char *line) {
   if (got == 6) {
     cameraReady = true;
     printSort(code, material, confidence, display, frames, msPerFrame);
+  }
+}
+
+void feedLine(char c) {
+  if (c == '\n' || c == '\r') {
+    if (lineLen == 0) return;
+    lineBuf[lineLen] = '\0';
+    if (!hasPending) {
+      memcpy(pending, lineBuf, lineLen + 1);
+      hasPending = true;
+      pendingTrunc = lineTrunc;
+      pendingExtra = lineExtra;
+    } else {
+      missedLines++;
+    }
+    lineLen = 0;
+    lineTrunc = false;
+    lineExtra = 0;
     return;
   }
+  if (lineLen < sizeof(lineBuf) - 1) {
+    lineBuf[lineLen++] = c;
+  } else {
+    lineTrunc = true;
+    if (lineExtra < 255) lineExtra++;
+  }
+}
 
-  Serial.print("Camera said: ");
-  Serial.println(line);
+void drain() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    byteCount++;
+    lastByteMs = millis();
+    if (c != '\n' && c != '\r' && !isText((uint8_t)c)) weirdBytes++;
+    ringPush((uint8_t)c);
+    feedLine(c);
+    pulseLed();
+    sampleVcc();
+  }
+}
+
+void printChunk() {
+  if (ringHead == ringTail) return;
+  if (Serial.availableForWrite() < 48) return;
+
+  uint8_t pendingBytes = ringCount();
+  if (pendingBytes > 8) pendingBytes = 8;
+  uint8_t first = ringPeek(0);
+  if (first == '\n' || first == '\r') {
+    ringPop();
+    return;
+  }
+  bool text = isText(first);
+  uint8_t take = 0;
+  while (take < pendingBytes) {
+    uint8_t c = ringPeek(take);
+    if (c == '\n' || c == '\r') break;
+    if (isText(c) != text) break;
+    take++;
+  }
+  if (take == 0) return;
+
+  Serial.print("# RX t=");
+  Serial.print(millis());
+  if (text) Serial.print(" \"");
+  else Serial.print(" HEX");
+  for (uint8_t i = 0; i < take; i++) {
+    uint8_t c = ringPop();
+    if (text) {
+      Serial.print((char)c);
+    } else {
+      Serial.print(' ');
+      if (c < 16) Serial.print('0');
+      Serial.print(c, HEX);
+    }
+  }
+  if (text) Serial.print('"');
+  Serial.println();
 }
 
 void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
-  Serial.begin(115200);
-  Serial.println();
-  Serial.println("=== BinSight Uno ===");
-  Serial.println("Waiting for the camera on pin 0...");
-  lastWaitNote = millis();
+  loadResetCount();
+  startVcc();
+  Serial.begin(9600);
+
+  Serial.print("# BOOT rst=");
+  Serial.print(resetCount);
+  Serial.print(" flags=");
+  printResetFlags();
+  Serial.print(" Vcc=");
+  Serial.println(lastVcc);
+  Serial.println("# rst= climbs only on a real Uno reset");
+  Serial.println("# pass is a clean HB line after the boot garbage");
+  Serial.println("# type ping and expect # PONG");
+  lastStatMs = millis();
+  memset(lastLine, 0, sizeof(lastLine));
+  lastStage[0] = '\0';
 }
 
 void loop() {
-  while (Serial.available()) {
-    char c = Serial.read();
-    if (c == '\n' || c == '\r') {
-      if (lineLen > 0) {
-        lineBuf[lineLen] = '\0';
-        handleLine(lineBuf);
-        lineLen = 0;
-      }
-    } else if (lineLen < sizeof(lineBuf) - 1) {
-      lineBuf[lineLen++] = c;
-    }
+  drain();
+  sampleVcc();
+  serviceLed();
+
+  if (hasPending && Serial.availableForWrite() >= 48) {
+    hasPending = false;
+    handleLine(pending, pendingTrunc, pendingExtra);
+  } else {
+    printChunk();
   }
 
-  if (!cameraReady && (uint32_t)(millis() - lastWaitNote) >= WAIT_NOTE_MS) {
-    Serial.println("still waiting — check D6 to pin 0, and the ground wire");
-    lastWaitNote = millis();
+  if ((uint32_t)(millis() - lastStatMs) >= STAT_MS &&
+      Serial.availableForWrite() >= 56) {
+    lastStatMs = millis();
+    printStat();
   }
 }

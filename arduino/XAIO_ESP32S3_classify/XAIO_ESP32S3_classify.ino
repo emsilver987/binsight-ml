@@ -6,7 +6,7 @@
  * averages the frame probabilities, applies the rules.yaml thresholds, and
  * prints the material and stream on Serial.
  *
- * Commands (115200 baud, line ending "Newline"):
+ * Commands (USB Serial, 9600 baud, line ending "Newline"):
  *   item 0001   set the current item ID (creates /item0001/ on the card)
  *   cap         capture one burst of FRAMES_PER_BURST frames for the current item
  *   sort        classify the item in front of the camera and print the decision
@@ -17,9 +17,20 @@
  *   status      show current item, next burst number, free space
  *   help        show this list
  *
- * Uno link: D6 (TX) to Uno pin 0 (RX), grounds tied. 115200.
- * Each decision is also one line on D6: SORT <code> <material> <conf> <display> <frames> <ms>
- * Re-upload this sketch before watching the Uno. The previous firmware never transmitted.
+ * Uno link: D6 (TX, GPIO43) to Uno pin 0 (RX), grounds tied, 9600.
+ * D7 (RX, GPIO44) stays unconnected. Power the XIAO from its own USB-C
+ * for this test. Do not tie Uno 5V or 3V3 to the XIAO until heartbeats
+ * keep going through camera init.
+ * USB Serial mirrors the same lines; it does not reach the Uno. The boot
+ * ROM still dumps 115200 text on D6 before setup(), so the Uno's first
+ * bytes look like garbage. The pass is a clean HB line after that.
+ *   HB <ms> <n>          every 500 ms for 8 s, then every 2 s
+ *   STAGE psram | model | camera | sd | sd-none
+ *   ERR <what>           init failed; heartbeats continue, sorting does not
+ *   READY
+ *   SORT <code> <material> <conf> <display> <frames> <ms>
+ * The 8 s of heartbeats run before PSRAM, the model, or the camera. A
+ * reboot during init shows up as that count starting over.
  *
  * Open this folder in the Arduino IDE, not arduino/XAIO_ESP32S3.ino.
  * The IDE compiles every .ino in a folder as one sketch.
@@ -58,8 +69,20 @@ const int JPEG_QUALITY = 10;        // 0-63, lower = better quality, bigger file
 const int SD_CS_PIN = 21;           // XIAO Sense microSD chip select
 const size_t kArenaBytes = 1024 * 1024;  // PSRAM working memory for the int8 model
 const int LINK_RX_PIN = 44;         // D7. Leave it unconnected; Uno TX is 5 V.
-const int LINK_TX_PIN = 43;         // D6 -> Uno pin 0 (RX)
+const int LINK_TX_PIN = 43;         // D6 -> Uno pin 0 (RX).
+const uint32_t LINK_BAUD = 9600;
+const uint32_t BRINGUP_MS = 8000;    // heartbeats before PSRAM, model, or camera
+const uint32_t BRINGUP_BEAT_MS = 500;
+const uint32_t LOOP_BEAT_MS = 2000;
 const uint32_t AUTO_GAP_MS = 3000;  // pause between automatic sorts
+
+// UART0 on GPIO43/44. USB Serial is a different port and never reaches the Uno.
+HardwareSerial Link(0);
+
+void linkSend(const char *line) {
+  Link.println(line);
+  Serial.println(line);
+}
 
 // ---------------------------------------------------------------------------
 // XIAO ESP32-S3 Sense camera pins, hardcoded.
@@ -94,8 +117,11 @@ int lastBurst = -1;        // burst number most recently captured (for undo)
 String lineBuf = "";       // accumulates serial characters until newline
 bool sdReady = false;
 bool modelReady = false;
+bool linkReady = false;        // set after READY; failures keep heartbeating only
 bool autoSort = true;          // headless: the Uno is the only serial monitor
 uint32_t lastSortMs = 0;
+uint32_t heartbeatCount = 0;
+uint32_t lastHeartbeatMs = 0;
 tflite::MicroInterpreter *interpreter = nullptr;
 TfLiteTensor *inputTensor = nullptr;
 TfLiteTensor *outputTensor = nullptr;
@@ -254,7 +280,7 @@ bool prepareInput(const uint8_t *rgb, int width, int height) {
 
 void sortItem() {
   if (!modelReady) {
-    Serial.println("ERR: model is not ready");
+    linkSend("ERR model");
     return;
   }
 
@@ -282,7 +308,7 @@ void sortItem() {
     size_t rgbBytes = (size_t)fb->width * fb->height * 3;
     uint8_t *rgb = (uint8_t *)heap_caps_malloc(rgbBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!rgb) {
-      Serial.println("ERR: no PSRAM for the RGB buffer");
+      linkSend("ERR psram");
       esp_camera_fb_return(fb);
       return;
     }
@@ -314,7 +340,7 @@ void sortItem() {
   }
 
   if (used == 0) {
-    Serial.println("ERR: no frames classified");
+    linkSend("ERR frames");
     return;
   }
   for (int klass = 0; klass < kClassCount; klass++) classScores[klass] /= used;
@@ -355,9 +381,11 @@ void sortItem() {
   Serial.printf("frames: %d\n", used);
   Serial.printf("ms/frame: %lu\n", msPerFrame);
 
-  // Same decision, one line, out D6 to the Uno.
-  Serial1.printf("SORT %c %s %.3f %s %d %lu\n",
-                 code, kClassNames[material], confidence, display, used, msPerFrame);
+  // Same decision, one line, out D6 to the Uno. The block above stays on USB.
+  char decision[96];
+  snprintf(decision, sizeof(decision), "SORT %c %s %.3f %s %d %lu",
+           code, kClassNames[material], confidence, display, used, msPerFrame);
+  linkSend(decision);
   lastSortMs = millis();
 }
 
@@ -562,44 +590,81 @@ void handleCommand(String line) {
 // ---------------------------------------------------------------------------
 // Arduino entry points
 // ---------------------------------------------------------------------------
+void linkStage(const char *stage) {
+  char line[32];
+  snprintf(line, sizeof(line), "STAGE %s", stage);
+  linkSend(line);
+}
+
+void sendHeartbeat() {
+  char line[40];
+  snprintf(line, sizeof(line), "HB %lu %lu",
+           (unsigned long)millis(), (unsigned long)heartbeatCount);
+  heartbeatCount++;
+  linkSend(line);
+  lastHeartbeatMs = millis();
+}
+
+// Speak before anything that can brown out or hang, so a reboot is obvious.
+void bringupHeartbeats() {
+  uint32_t start = millis();
+  sendHeartbeat();
+  while ((uint32_t)(millis() - start) < BRINGUP_MS) {
+    if ((uint32_t)(millis() - lastHeartbeatMs) >= BRINGUP_BEAT_MS) {
+      sendHeartbeat();
+    }
+    delay(5);
+  }
+}
+
 void setup() {
-  Serial.begin(115200);
-  Serial1.begin(115200, SERIAL_8N1, LINK_RX_PIN, LINK_TX_PIN);
-  delay(2000);  // native USB: give the Serial Monitor time to reconnect after reset
+  // D6 first. USB Serial is only the mirror, and the monitor may still be
+  // reconnecting while the first heartbeats go out to the Uno.
+  Link.begin(LINK_BAUD, SERIAL_8N1, LINK_RX_PIN, LINK_TX_PIN);
+  Serial.begin(LINK_BAUD);
+  bringupHeartbeats();
+
   Serial.println("\n=== BinSight classify ===");
 
   if (!psramFound()) {
     Serial.println("FATAL: no PSRAM. Set Tools -> PSRAM -> OPI PSRAM and re-upload.");
-    Serial1.println("ERR psram");
+    linkSend("ERR psram");
     return;
   }
+  linkStage("psram");
   Serial.printf("PSRAM: %u KB\n", (unsigned)(ESP.getPsramSize() / 1024));
 
   if (!initModel()) {
     Serial.println("FATAL: model init failed.");
-    Serial1.println("ERR model");
+    linkSend("ERR model");
     return;
   }
+  linkStage("model");
 
   if (!initCamera()) {
     Serial.println("FATAL: camera init failed. Check the camera board is seated.");
-    Serial1.println("ERR camera");
+    linkSend("ERR camera");
     return;
   }
+  linkStage("camera");
   Serial.println("Camera: OK (QVGA JPEG)");
 
   if (!SD.begin(SD_CS_PIN)) {
     Serial.println("SD mount failed. `sort` still works; `cap` needs the card.");
+    linkStage("sd-none");
   } else {
     sdReady = true;
+    linkStage("sd");
     Serial.printf("SD: OK, %llu MB free\n",
                   (SD.totalBytes() - SD.usedBytes()) / (1024ULL * 1024ULL));
   }
 
   printHelp();
-  Serial.println("Uno link on D6. Auto-sort is on (`stop` pauses it).");
-  Serial1.println("READY");
+  Serial.println("Uno link on D6 at 9600. Auto-sort is on (`stop` pauses it).");
+  linkSend("READY");
+  linkReady = true;
   lastSortMs = millis();
+  lastHeartbeatMs = millis();
 }
 
 void loop() {
@@ -617,9 +682,13 @@ void loop() {
     }
   }
 
-  // With the USB cable on the Uno, nobody can type `sort`. Classify on a timer
-  // and let the Uno print it. `stop` pauses this while you use the XIAO monitor.
-  if (autoSort && modelReady && lineBuf.length() == 0 &&
+  // Heartbeats pause inside sortItem(). A failed setup leaves linkReady
+  // clear, so sorting never starts and the beat continues on its own.
+  if ((uint32_t)(millis() - lastHeartbeatMs) >= LOOP_BEAT_MS) {
+    sendHeartbeat();
+  }
+
+  if (linkReady && autoSort && modelReady && lineBuf.length() == 0 &&
       (uint32_t)(millis() - lastSortMs) >= AUTO_GAP_MS) {
     sortItem();
   }
