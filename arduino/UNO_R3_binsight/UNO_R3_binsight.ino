@@ -11,33 +11,46 @@
  *   # LINK   heartbeat, stage, ready, or error from the XIAO
  *   # PONG   reply to typing ping
  *
- * The XIAO boot ROM still talks at 115200, so the first second on pin 0 is
+ * The XIAO boot ROM still talks at 115200, so the first second on pin 8 is
  * garbage (# RX HEX). The pass is a clean HB line after that.
+ * Typing stays on the USB port. Pin 0 is that port, so the camera cannot
+ * share it: the XIAO holds the wire and the keyboard bytes never arrive.
  *
  * rst= climbs only when the Uno resets. Opening the Serial Monitor resets it
  * once. If rst climbs while the monitor stays open, the Uno is resetting itself.
  * Vcc and min are the Uno's 5 V rail in millivolts. A min well under 4700 is a sag.
  * hint= on STAT is a first pass over those counters, not a final diagnosis.
  * A sort sends nothing for several seconds. The quiet hint waits 20 s so
- * that gap is not called a dead link.
+ * that gap is not called a dead link.  
  *
  * Power: USB cable in the XIAO and USB cable in the Uno, grounds tied.
  * Do not connect Uno 5V or 3V3 to the XIAO until heartbeats survive camera
- * init. D6 stays on Uno pin 0. Leave Uno pin 1 (TX) unconnected.
+ * init. Leave Uno pins 0 and 1 for the USB cable only.
  *
  * Wire:
- *   XIAO D6  -> Uno pin 0 (RX)
+ *   XIAO D6  -> Uno pin 8 (camera RX)
  *   XIAO GND -> Uno GND
+ *   Uno pin 9 -> 10k -> XIAO D7 -> 20k -> GND
  *
- * Unplug the wire from pin 0 while uploading, then plug it back.
- * Board: Arduino Uno. Serial Monitor: 9600 baud.
+ * Pin 9 is 5 V. Do not tie it straight to D7.
+ * Board: Arduino Uno. Serial Monitor: 9600 baud, line ending Newline.
+ *
+ * Commands, typed in this monitor:
+ *   ping    local reply, # PONG, no camera needed
+ *   guess   ask the camera to classify once
+ *   auto    keep classifying
+ *   stop    wait for guess again
  */
 
 #include <EEPROM.h>
+#include <SoftwareSerial.h>
+
+SoftwareSerial linkPort(8, 9);  // RX pin 8 from XIAO D6, TX pin 9 to XIAO D7
 
 const uint32_t STAT_MS = 1000;
 const uint32_t QUIET_MS = 20000;  // one sort blocks the link for several seconds
 const uint8_t RING_CAP = 128;  // must be a power of two
+const uint8_t LINE_Q = 4;
 const uint8_t EE_MAGIC = 0xB1;
 
 // Saved before the Arduino core clears RAM. Optiboot usually clears MCUSR
@@ -58,10 +71,15 @@ uint8_t lineLen = 0;
 bool lineTrunc = false;
 uint8_t lineExtra = 0;
 
-char pending[80];
-bool hasPending = false;
-bool pendingTrunc = false;
-uint8_t pendingExtra = 0;
+char lineQ[LINE_Q][80];
+bool lineQTrunc[LINE_Q];
+uint8_t lineQExtra[LINE_Q];
+uint8_t lineQHead = 0;
+uint8_t lineQTail = 0;
+uint8_t lineQCount = 0;
+
+char cmdBuf[16];
+uint8_t cmdLen = 0;
 
 char lastLine[24];
 uint8_t ring[RING_CAP];
@@ -268,7 +286,7 @@ void printStat() {
   Serial.print(" tail=\"");
   printEscaped(lastLine, (uint8_t)strlen(lastLine));
   Serial.print("\"");
-  if (byteCount == 0) Serial.print(" hint=no_bytes_on_pin0");
+  if (byteCount == 0) Serial.print(" hint=no_bytes_on_pin8");
   else if ((uint32_t)(millis() - lastByteMs) > QUIET_MS) Serial.print(" hint=bytes_then_silence");
   else if (cameraReady) Serial.print(" hint=link_up");
   else if (byteCount > 8 && weirdBytes * 4 > byteCount) Serial.print(" hint=mostly_garbage");
@@ -313,10 +331,6 @@ void handleLine(char *line, bool truncated, uint8_t extra) {
 
   if (weird > 0) return;
 
-  if (strcmp(line, "ping") == 0) {
-    Serial.println("# PONG");
-    return;
-  }
   if (strcmp(line, "stat") == 0) {
     printStat();
     return;
@@ -357,29 +371,61 @@ void handleLine(char *line, bool truncated, uint8_t extra) {
     return;
   }
 
+  // avr-libc sscanf has no %f unless the float scanf library is linked.
   char code;
   char material[32];
   float confidence = 0;
   char display[16];
   int frames = 0;
   unsigned long msPerFrame = 0;
-  int got = sscanf(line, "SORT %c %31s %f %15s %d %lu",
-                   &code, material, &confidence, display, &frames, &msPerFrame);
-  if (got == 6) {
-    cameraReady = true;
-    printSort(code, material, confidence, display, frames, msPerFrame);
-  }
+  if (!parseSort(line, &code, material, &confidence, display, &frames, &msPerFrame)) return;
+  cameraReady = true;
+  printSort(code, material, confidence, display, frames, msPerFrame);
+}
+
+bool parseSort(const char *line, char *code, char *material, float *confidence,
+               char *display, int *frames, unsigned long *msPerFrame) {
+  if (strncmp(line, "SORT ", 5) != 0) return false;
+  const char *p = line + 5;
+  if (p[0] == '\0' || p[1] != ' ') return false;
+  *code = p[0];
+  p += 2;
+
+  uint8_t n = 0;
+  while (*p != '\0' && *p != ' ' && n < 31) material[n++] = *p++;
+  material[n] = '\0';
+  if (n == 0 || *p != ' ') return false;
+  p++;
+
+  *confidence = atof(p);
+  while (*p != '\0' && *p != ' ') p++;
+  if (*p != ' ') return false;
+  p++;
+
+  n = 0;
+  while (*p != '\0' && *p != ' ' && n < 15) display[n++] = *p++;
+  display[n] = '\0';
+  if (n == 0 || *p != ' ') return false;
+  p++;
+
+  *frames = atoi(p);
+  while (*p != '\0' && *p != ' ') p++;
+  if (*p != ' ') return false;
+  p++;
+  *msPerFrame = strtoul(p, NULL, 10);
+  return true;
 }
 
 void feedLine(char c) {
   if (c == '\n' || c == '\r') {
     if (lineLen == 0) return;
     lineBuf[lineLen] = '\0';
-    if (!hasPending) {
-      memcpy(pending, lineBuf, lineLen + 1);
-      hasPending = true;
-      pendingTrunc = lineTrunc;
-      pendingExtra = lineExtra;
+    if (lineQCount < LINE_Q) {
+      memcpy(lineQ[lineQHead], lineBuf, lineLen + 1);
+      lineQTrunc[lineQHead] = lineTrunc;
+      lineQExtra[lineQHead] = lineExtra;
+      lineQHead = (uint8_t)((lineQHead + 1) % LINE_Q);
+      lineQCount++;
     } else {
       missedLines++;
     }
@@ -396,9 +442,33 @@ void feedLine(char c) {
   }
 }
 
-void drain() {
+void readMonitor() {
   while (Serial.available()) {
     char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (cmdLen == 0) continue;
+      cmdBuf[cmdLen] = '\0';
+      if (strcmp(cmdBuf, "ping") == 0) {
+        Serial.println("# PONG");
+      } else if (strcmp(cmdBuf, "guess") == 0 || strcmp(cmdBuf, "auto") == 0 ||
+                 strcmp(cmdBuf, "stop") == 0) {
+        Serial.print("# CMD ");
+        Serial.println(cmdBuf);
+        linkPort.println(cmdBuf);
+      } else {
+        Serial.print("# unknown ");
+        Serial.println(cmdBuf);
+      }
+      cmdLen = 0;
+    } else if (cmdLen < sizeof(cmdBuf) - 1) {
+      cmdBuf[cmdLen++] = c;
+    }
+  }
+}
+
+void drain() {
+  while (linkPort.available()) {
+    char c = linkPort.read();
     byteCount++;
     lastByteMs = millis();
     if (c != '\n' && c != '\r' && !isText((uint8_t)c)) weirdBytes++;
@@ -453,6 +523,7 @@ void setup() {
   loadResetCount();
   startVcc();
   Serial.begin(9600);
+  linkPort.begin(9600);
 
   Serial.print("# BOOT rst=");
   Serial.print(resetCount);
@@ -462,20 +533,25 @@ void setup() {
   Serial.println(lastVcc);
   Serial.println("# rst= climbs only on a real Uno reset");
   Serial.println("# pass is a clean HB line after the boot garbage");
+  Serial.println("# camera bytes are on pin 8, typing stays on this monitor");
   Serial.println("# type ping and expect # PONG");
+  Serial.println("# type guess for one classification, auto to repeat, stop to wait");
   lastStatMs = millis();
   memset(lastLine, 0, sizeof(lastLine));
   lastStage[0] = '\0';
 }
 
 void loop() {
+  readMonitor();
   drain();
   sampleVcc();
   serviceLed();
 
-  if (hasPending && Serial.availableForWrite() >= 48) {
-    hasPending = false;
-    handleLine(pending, pendingTrunc, pendingExtra);
+  if (lineQCount > 0 && Serial.availableForWrite() >= 48) {
+    uint8_t slot = lineQTail;
+    lineQTail = (uint8_t)((lineQTail + 1) % LINE_Q);
+    lineQCount--;
+    handleLine(lineQ[slot], lineQTrunc[slot], lineQExtra[slot]);
   } else {
     printChunk();
   }

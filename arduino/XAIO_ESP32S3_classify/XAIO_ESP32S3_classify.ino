@@ -9,18 +9,22 @@
  * Commands (USB Serial, 9600 baud, line ending "Newline"):
  *   item 0001   set the current item ID (creates /item0001/ on the card)
  *   cap         capture one burst of FRAMES_PER_BURST frames for the current item
- *   sort        classify the item in front of the camera and print the decision
+ *   guess       classify once and send the decision to the Uno
+ *   sort        same as guess
  *   auto        keep classifying and send each decision to the Uno
  *   stop        pause that automatic classify loop
+ *
+ * Auto-sort is off until `auto`. The Uno can send guess, auto, or stop
+ * into D7; every other line on that pin is ignored.
  *   undo        delete the last burst you captured
  *   ls          list the files for the current item
  *   status      show current item, next burst number, free space
  *   help        show this list
  *
- * Uno link: D6 (TX, GPIO43) to Uno pin 0 (RX), grounds tied, 9600.
- * D7 (RX, GPIO44) stays unconnected. Power the XIAO from its own USB-C
- * for this test. Do not tie Uno 5V or 3V3 to the XIAO until heartbeats
- * keep going through camera init.
+ * Uno link: D6 (TX, GPIO43) to Uno pin 8, grounds tied, 9600.
+ * Commands arrive on D7 from Uno pin 9. Pin 9 is 5 V, so use a divider:
+ * pin 9 -- 10k -- D7 -- 20k -- GND. Do not connect pin 9 straight to D7.
+ * Power the XIAO from its own USB-C. Do not tie Uno 5V or 3V3 to the XIAO.
  * USB Serial mirrors the same lines; it does not reach the Uno. The boot
  * ROM still dumps 115200 text on D6 before setup(), so the Uno's first
  * bytes look like garbage. The pass is a clean HB line after that.
@@ -68,8 +72,8 @@ const int WARMUP_FRAMES = 4;        // discarded before each burst (see captureB
 const int JPEG_QUALITY = 10;        // 0-63, lower = better quality, bigger files
 const int SD_CS_PIN = 21;           // XIAO Sense microSD chip select
 const size_t kArenaBytes = 1024 * 1024;  // PSRAM working memory for the int8 model
-const int LINK_RX_PIN = 44;         // D7. Leave it unconnected; Uno TX is 5 V.
-const int LINK_TX_PIN = 43;         // D6 -> Uno pin 0 (RX).
+const int LINK_RX_PIN = 44;         // D7. Uno pin 9 only through a 10k/20k divider.
+const int LINK_TX_PIN = 43;         // D6 -> Uno pin 8 (RX).
 const uint32_t LINK_BAUD = 9600;
 const uint32_t BRINGUP_MS = 8000;    // heartbeats before PSRAM, model, or camera
 const uint32_t BRINGUP_BEAT_MS = 500;
@@ -118,8 +122,11 @@ String lineBuf = "";       // accumulates serial characters until newline
 bool sdReady = false;
 bool modelReady = false;
 bool linkReady = false;        // set after READY; failures keep heartbeating only
-bool autoSort = true;          // headless: the Uno is the only serial monitor
+bool autoSort = false;         // waits for guess; auto turns the loop on
 uint32_t lastSortMs = 0;
+char linkCmd[16];
+uint8_t linkCmdLen = 0;
+bool linkCmdOverflow = false;
 uint32_t heartbeatCount = 0;
 uint32_t lastHeartbeatMs = 0;
 tflite::MicroInterpreter *interpreter = nullptr;
@@ -294,6 +301,7 @@ void sortItem() {
   int used = 0;
   uint32_t inferMs = 0;
   uint32_t start = millis();
+  uint32_t decisionStart = start;
   Serial.println("Sorting...");
 
   for (int frame = 0; frame < kVoteWindow; frame++) {
@@ -380,6 +388,7 @@ void sortItem() {
   Serial.printf("display: %s\n", display);
   Serial.printf("frames: %d\n", used);
   Serial.printf("ms/frame: %lu\n", msPerFrame);
+  Serial.printf("decision_ms: %lu\n", (unsigned long)(millis() - decisionStart));
 
   // Same decision, one line, out D6 to the Uno. The block above stays on USB.
   char decision[96];
@@ -563,8 +572,25 @@ void printStatus() {
   Serial.printf("Model: %s\n", modelReady ? "ready" : "not ready");
 }
 
+void printMetrics() {
+  Serial.println("--- metrics ---");
+  Serial.printf("psram_total_kb: %u\n", (unsigned)(ESP.getPsramSize() / 1024));
+  Serial.printf("psram_free_kb: %u\n", (unsigned)(ESP.getFreePsram() / 1024));
+  Serial.printf("heap_free_kb: %u\n", (unsigned)(ESP.getFreeHeap() / 1024));
+  if (modelReady && interpreter) {
+    Serial.printf("model_kb: %u\n", (unsigned)(TFLMmodelLength / 1024));
+    Serial.printf("arena_reserved_kb: %u\n", (unsigned)(kArenaBytes / 1024));
+    Serial.printf("arena_used_kb: %u\n",
+                  (unsigned)(interpreter->arena_used_bytes() / 1024));
+  }
+  Serial.printf("input_px: %d\n", kImageSize);
+  Serial.println("capture_px: 320x240");
+  Serial.printf("frames: %d\n", kVoteWindow);
+  Serial.printf("link_baud: %lu\n", (unsigned long)LINK_BAUD);
+}
+
 void printHelp() {
-  Serial.println("Commands: item <4 digits> | cap | sort | auto | stop | undo | ls | status | help");
+  Serial.println("Commands: guess | metrics | auto | stop | item <4 digits> | cap | sort | undo | ls | status | help");
 }
 
 void handleCommand(String line) {
@@ -573,13 +599,16 @@ void handleCommand(String line) {
 
   if (line.startsWith("item ")) setItem(line.substring(5));
   else if (line == "cap") captureBurst();
-  else if (line == "sort") sortItem();
-  else if (line == "auto") {
+  else if (line == "metrics") printMetrics();
+  else if (line == "guess" || line == "sort") {
+    linkSend("STAGE guess");
+    sortItem();
+  } else if (line == "auto") {
     autoSort = true;
-    Serial.println("Auto-sort on. Decisions go out D6 to the Uno.");
+    linkSend("STAGE auto");
   } else if (line == "stop") {
     autoSort = false;
-    Serial.println("Auto-sort paused. Type `sort` or `auto`.");
+    linkSend("STAGE stop");
   } else if (line == "undo") undoBurst();
   else if (line == "ls") listItem();
   else if (line == "status") printStatus();
@@ -660,16 +689,36 @@ void setup() {
   }
 
   printHelp();
-  Serial.println("Uno link on D6 at 9600. Auto-sort is on (`stop` pauses it).");
+  printMetrics();
+  Serial.println("Uno link on D6 at 9600. Waiting for `guess` (`auto` repeats).");
   linkSend("READY");
   linkReady = true;
   lastSortMs = millis();
   lastHeartbeatMs = millis();
 }
 
+void takeLinkChar(char c) {
+  if (c == '\n' || c == '\r') {
+    if (!linkCmdOverflow && linkCmdLen > 0) {
+      linkCmd[linkCmdLen] = '\0';
+      if (strcmp(linkCmd, "guess") == 0 || strcmp(linkCmd, "sort") == 0 ||
+          strcmp(linkCmd, "auto") == 0 || strcmp(linkCmd, "stop") == 0) {
+        handleCommand(String(linkCmd));
+      }
+    }
+    linkCmdLen = 0;
+    linkCmdOverflow = false;
+    return;
+  }
+  if (linkCmdLen < sizeof(linkCmd) - 1) linkCmd[linkCmdLen++] = c;
+  else linkCmdOverflow = true;
+}
+
 void loop() {
   // Non-blocking line reader: collect characters until a newline, then act.
   // Reading this way (rather than Serial.readStringUntil) never stalls loop().
+  while (Link.available()) takeLinkChar((char)Link.read());
+
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
@@ -688,7 +737,7 @@ void loop() {
     sendHeartbeat();
   }
 
-  if (linkReady && autoSort && modelReady && lineBuf.length() == 0 &&
+  if (linkReady && autoSort && modelReady && lineBuf.length() == 0 && linkCmdLen == 0 &&
       (uint32_t)(millis() - lastSortMs) >= AUTO_GAP_MS) {
     sortItem();
   }
