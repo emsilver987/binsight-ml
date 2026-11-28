@@ -26,6 +26,8 @@ Copied from the XIAO serial log after boot and five `guess` commands. `ms/frame`
 
 | Metric | Value |
 | --- | --- |
+| Program storage used (bytes) | 1200407 of 3342336 (35%) |
+| Global variables (bytes) | 37608 of 327680 (11%) |
 | PSRAM total (KB) | 8192 |
 | PSRAM free after boot (KB) | 7132 |
 | Internal heap free after boot (KB) | 306 |
@@ -46,17 +48,15 @@ Invoke time did not move across these five guesses. A full decision takes about 
 
 ### Uno
 
-Still open. The camera log does not include the Uno's flash size or supply.
-
 | Metric | Value |
 | --- | --- |
-| Program storage used (bytes) | |
-| Program storage maximum (bytes) | |
+| Program storage used (bytes) | 10870 of 32256 (33%) |
 | Global variables (bytes) | |
-| Global variable maximum (bytes) | |
 | Supply while the link is up (mV) | 4434 |
 
-While heartbeats were arriving, `Vcc` sat at 4434 mV and the low for that session was 4417 mV. The 3498 mV printed on `# BOOT` is the first sample, taken before the measurement has settled. The Uno also parsed one guess end to end: cardboard at 0.688, code `?`, lid closed. Program storage and globals are still blank. They are the two sentences the IDE prints after a successful Uno upload, and this monitor log does not include them.
+While heartbeats were arriving, `Vcc` sat at 4434 mV and the low for that session was 4417 mV. The 3498 mV printed on `# BOOT` is the first sample, taken before the measurement has settled. The Uno also parsed one guess end to end: cardboard at 0.688, code `?`, lid closed.
+
+The global-variable line pasted for the Uno is the same 37608-of-327680 line as the XIAO. An Uno has 2048 bytes of SRAM, so that figure is the camera board. Upload the Uno sketch once more and copy the "Global variables use" sentence from that upload.
 
 ### Link
 
@@ -72,7 +72,7 @@ Time on the wire is `47 × 10 / 9600` seconds, which is 48.96 ms, reported here 
 
 ## Model, already measured
 
-These numbers are from the held-out test split of `runs/binsight_augmented`, not from the camera. The Uno's program storage and global RAM are the cells that still need the IDE upload lines.
+These numbers are from the held-out test split of `runs/binsight_augmented`, not from the camera. The Uno's global RAM is the cell that still needs the IDE upload line from the Uno, not the XIAO.
 
 | Metric | Value |
 | --- | --- |
