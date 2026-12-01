@@ -24,7 +24,6 @@ const char *kStreamDisplays[kStreamCount] = {
   "RECYCLE", "TRASH", "COMPOST", "SPECIAL"
 };
 
-// Class output index -> stream index. Same order as the model softmax.
 const uint8_t kClassToStream[kClassCount] = {
   0, 0, 1, 0, 0, 0, 1, 2, 3, 1
 };

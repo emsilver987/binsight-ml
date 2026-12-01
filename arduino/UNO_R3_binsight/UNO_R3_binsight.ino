@@ -1,58 +1,3 @@
-/*
- * BinSight lid board — Arduino Uno R3
- *
- * Debug build. Every line this sketch prints starts with "#", so a corrupted
- * monitor log can still be told apart from camera bytes.
- *
- *   # BOOT   once each time the Uno processor actually resets
- *   # RX     bytes that arrived on pin 0, quoted if text, HEX if not
- *   # LINE   one camera line, escaped, never printed raw
- *   # STAT   once a second: uptime, reset count, supply, byte counts
- *   # LINK   heartbeat, stage, ready, or error from the XIAO
- *   # PONG   reply to typing ping
- *
- * The XIAO boot ROM still talks at 115200, so the first second on pin 8 is
- * garbage (# RX HEX). The pass is a clean HB line after that.
- * Typing stays on the USB port. Pin 0 is that port, so the camera cannot
- * share it: the XIAO holds the wire and the keyboard bytes never arrive.
- *
- * rst= climbs only when the Uno resets. Opening the Serial Monitor resets it
- * once. If rst climbs while the monitor stays open, the Uno is resetting itself.
- * Vcc and min are the Uno's 5 V rail in millivolts. A min well under 4700 is a sag.
- * hint= on STAT is a first pass over those counters, not a final diagnosis.
- * A sort sends nothing for several seconds. The quiet hint waits 20 s so
- * that gap is not called a dead link.  
- *
- * Power: USB cable in the XIAO and USB cable in the Uno, grounds tied.
- * Do not connect Uno 5V or 3V3 to the XIAO until heartbeats survive camera
- * init. Leave Uno pins 0 and 1 for the USB cable only.
- *
- * Wire:
- *   XIAO D6  -> Uno pin 8 (camera RX)
- *   XIAO GND -> Uno GND
- *   Breadboard + rail -> Uno 5V, - rail -> Uno GND
- *   LCD1602, 16-pin row, counted from the left:
- *     1 VSS and 5 RW and 16 K -> - rail
- *     2 VDD -> + rail
- *     3 VO -> middle leg of the 10k potentiometer
- *     4 RS -> pin 7,  6 E -> pin 6
- *     11 D4 -> pin 5, 12 D5 -> pin 4, 13 D6 -> pin 3, 14 D7 -> pin 2
- *     15 A -> 220 ohm -> + rail
- *     pins 7 through 10 stay empty
- *   Button left side (a10) -> - rail
- *   Button right side (j10) -> XIAO D7
- *
- * D7 is a 3.3 V pin. The button only ties it to ground. Do not connect
- * D7 to Uno 5V or to pin 9.
- * Board: Arduino Uno. Serial Monitor: 9600 baud, line ending Newline.
- *
- * Commands, typed in this monitor:
- *   ping    local reply, # PONG, no camera needed
- *   guess   ask the camera to classify once
- *   auto    keep classifying
- *   stop    wait for guess again
- */
-
 #include <EEPROM.h>
 #include <LiquidCrystal.h>
 #include <SoftwareSerial.h>
@@ -64,8 +9,7 @@ const uint32_t STAT_MS = 5000;
 const uint8_t LINE_Q = 4;
 const uint8_t EE_MAGIC = 0xB1;
 
-// Saved before the Arduino core clears RAM. Optiboot usually clears MCUSR
-// first, so flags= is often "none"; rst= in EEPROM is the counter that remains.
+// Optiboot clears MCUSR before setup; save it from .init3.
 uint8_t resetFlags __attribute__((section(".noinit"), used));
 
 void captureResetFlags() __attribute__((naked, used, section(".init3")));

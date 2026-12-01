@@ -1,53 +1,3 @@
-/*
- * BinSight classify firmware — XIAO ESP32-S3 Sense
- *
- * A copy of XAIO_ESP32S3.ino that also runs the int8 MobileNet on the camera.
- * `cap` still saves a JPEG burst to the microSD card. `sort` grabs a burst,
- * averages the frame probabilities, applies the rules.yaml thresholds, and
- * prints the material and stream on Serial.
- *
- * Commands (USB Serial, 9600 baud, line ending "Newline"):
- *   item 0001   set the current item ID (creates /item0001/ on the card)
- *   cap         capture one burst of FRAMES_PER_BURST frames for the current item
- *   guess       classify once and send the decision to the Uno
- *   sort        same as guess
- *   auto        keep classifying and send each decision to the Uno
- *   stop        pause that automatic classify loop
- *
- * Auto-sort is off until `auto`. A press of the D7 button is the same
- * as typing `guess`.
- *   undo        delete the last burst you captured
- *   ls          list the files for the current item
- *   status      show current item, next burst number, free space
- *   help        show this list
- *
- * Uno link: D6 (TX, GPIO43) to Uno pin 8, grounds tied, 9600.
- * The breadboard button is wired from XIAO D7 to ground. Pressing it
- * runs one guess. D7 is not connected to the Uno.
- * Power the XIAO from its own USB-C. Do not tie Uno 5V or 3V3 to the XIAO.
- * USB Serial mirrors the same lines; it does not reach the Uno. D6 is
- * the hardware UART at 9600. The boot ROM still dumps 115200 text on
- * D6 before setup(), so the Uno's first bytes look like garbage. The
- * pass is a clean HB line after that.
- *   HB <ms> <n>          every 500 ms for 8 s, then every 2 s
- *   STAGE psram | model | camera | sd | sd-none
- *   ERR <what>           init failed; heartbeats continue, sorting does not
- *   READY
- *   SORT <code> <material> <conf> <display> <frames> <ms>
- * The 8 s of heartbeats run before PSRAM, the model, or the camera. A
- * reboot during init shows up as that count starting over.
- *
- * Open this folder in the Arduino IDE, not arduino/XAIO_ESP32S3.ino.
- * The IDE compiles every .ino in a folder as one sketch.
- *
- * Board: XIAO_ESP32S3. Tools -> PSRAM -> OPI PSRAM.
- * TensorFlow Lite Micro comes with the ESP32 board package. Do not install
- * a separate TFLite library; an older one conflicts with this core.
- *
- * Regenerate the model headers after retraining, from binsight-ml/:
- *   .venv/bin/python src/export_tflite.py --config configs/binsight.yaml --run runs/binsight
- */
-
 #include <Arduino.h>
 #include <math.h>
 #include <string.h>
@@ -65,25 +15,21 @@
 #include "binsight_model.h"
 #include "binsight_labels.h"
 
-// ---------------------------------------------------------------------------
-// Capture settings — change these, not the code below
-// ---------------------------------------------------------------------------
-const int FRAMES_PER_BURST = 5;     // 3 bursts x 5 frames = 15 frames per item
-const int FRAME_INTERVAL_MS = 200;  // 5 fps
-const int WARMUP_FRAMES = 4;        // discarded before each burst (see captureBurst)
-const int JPEG_QUALITY = 10;        // 0-63, lower = better quality, bigger files
-const int SD_CS_PIN = 21;           // XIAO Sense microSD chip select
-const size_t kArenaBytes = 1024 * 1024;  // PSRAM working memory for the int8 model
-const int LINK_TX_PIN = 43;         // D6 -> Uno pin 8 (RX). UART0 TX at 9600.
-const int BUTTON_PIN = 44;          // D7. Breadboard button to GND. Active low.
+const int FRAMES_PER_BURST = 5;
+const int FRAME_INTERVAL_MS = 200;
+const int WARMUP_FRAMES = 4;
+const int JPEG_QUALITY = 10;
+const int SD_CS_PIN = 21;  // microSD CS; also the onboard LED
+const size_t kArenaBytes = 1024 * 1024;
+const int LINK_TX_PIN = 43;  // D6, UART0 TX to Uno pin 8
+const int BUTTON_PIN = 44;   // D7, button to GND
 const uint32_t LINK_BAUD = 9600;
-const uint32_t BRINGUP_MS = 8000;    // heartbeats before PSRAM, model, or camera
+const uint32_t BRINGUP_MS = 8000;
 const uint32_t BRINGUP_BEAT_MS = 500;
 const uint32_t LOOP_BEAT_MS = 2000;
-const uint32_t AUTO_GAP_MS = 3000;  // pause between automatic sorts
+const uint32_t AUTO_GAP_MS = 3000;
 
-// Same port that delivered clean HB lines to the Uno. USB Serial is a
-// different port. setup() takes D7 back from this UART for the button.
+// UART0 on D6. USB Serial is a separate port.
 HardwareSerial Link(0);
 
 void linkBegin() {
@@ -96,14 +42,6 @@ void linkSend(const char *line) {
   Serial.println(line);
 }
 
-// ---------------------------------------------------------------------------
-// XIAO ESP32-S3 Sense camera pins, hardcoded.
-// We skip board_config.h / camera_pins.h on purpose: this firmware only ever
-// targets one board, and hardcoding removes the "two models defined" failure
-// that crashed CameraWebServer.
-// Note: no LED/flash setup. GPIO 21 is the onboard LED *and* the SD chip
-// select, so touching the LED would corrupt SD writes.
-// ---------------------------------------------------------------------------
 #define PWDN_GPIO_NUM  -1
 #define RESET_GPIO_NUM -1
 #define XCLK_GPIO_NUM  10
@@ -121,16 +59,13 @@ void linkSend(const char *line) {
 #define HREF_GPIO_NUM  47
 #define PCLK_GPIO_NUM  13
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-String currentItem = "";   // e.g. "0001"; empty until `item` is used
-int lastBurst = -1;        // burst number most recently captured (for undo)
-String lineBuf = "";       // accumulates serial characters until newline
+String currentItem = "";
+int lastBurst = -1;
+String lineBuf = "";
 bool sdReady = false;
 bool modelReady = false;
-bool linkReady = false;        // set after READY; failures keep heartbeating only
-bool autoSort = false;         // waits for guess; auto turns the loop on
+bool linkReady = false;
+bool autoSort = false;
 uint32_t lastSortMs = 0;
 bool buttonIsDown = false;
 uint32_t buttonStableMs = 0;
@@ -140,9 +75,6 @@ tflite::MicroInterpreter *interpreter = nullptr;
 TfLiteTensor *inputTensor = nullptr;
 TfLiteTensor *outputTensor = nullptr;
 
-// ---------------------------------------------------------------------------
-// Camera
-// ---------------------------------------------------------------------------
 bool initCamera() {
   camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -165,16 +97,10 @@ bool initCamera() {
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
 
-  // Allocate buffers at QVGA directly (CameraWebServer allocated at UXGA so the
-  // browser could switch resolutions). Smaller buffers leave PSRAM for the model.
-  config.frame_size = FRAMESIZE_QVGA;      // 320x240, matches the dataset spec
-  config.pixel_format = PIXFORMAT_JPEG;    // sensor compresses; we write bytes as-is
+  config.frame_size = FRAMESIZE_QVGA;
+  config.pixel_format = PIXFORMAT_JPEG;
   config.jpeg_quality = JPEG_QUALITY;
   config.fb_location = CAMERA_FB_IN_PSRAM;
-
-  // Two buffers + GRAB_LATEST: the driver keeps filling the spare buffer in the
-  // background and hands us the newest frame, so timestamps reflect "now"
-  // rather than a frame captured whenever we last asked.
   config.fb_count = 2;
   config.grab_mode = CAMERA_GRAB_LATEST;
 
@@ -186,9 +112,6 @@ bool initCamera() {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Model
-// ---------------------------------------------------------------------------
 bool initModel() {
   const tflite::Model *model = tflite::GetModel(TFLM_binsight_model);
   if (model->version() != TFLITE_SCHEMA_VERSION) {
@@ -198,8 +121,7 @@ bool initModel() {
     return false;
   }
 
-  // The tensor arena is far too big for internal RAM. The camera buffers
-  // already live in PSRAM, and so does this.
+  // Arena does not fit in internal RAM.
   uint8_t *arena = (uint8_t *)heap_caps_aligned_alloc(
       16, kArenaBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!arena) {
@@ -240,8 +162,7 @@ bool initModel() {
   return true;
 }
 
-// Center-crop to a square, bilinear-resize to 96x96, then the same
-// MobileNet scaling the laptop uses: pixel/127.5 - 1, quantized to int8.
+// Center-crop, bilinear resize to 96x96, then pixel/127.5 - 1 quantized to int8.
 bool prepareInput(const uint8_t *rgb, int width, int height) {
   int side = width < height ? width : height;
   int originX = (width - side) / 2;
@@ -397,7 +318,6 @@ void sortItem() {
   Serial.printf("ms/frame: %lu\n", msPerFrame);
   Serial.printf("decision_ms: %lu\n", (unsigned long)(millis() - decisionStart));
 
-  // Same decision, one line, out D6 to the Uno. The block above stays on USB.
   char decision[96];
   snprintf(decision, sizeof(decision), "SORT %c %s %.3f %s %d %lu",
            code, kClassNames[material], confidence, display, used, msPerFrame);
@@ -405,9 +325,6 @@ void sortItem() {
   lastSortMs = millis();
 }
 
-// ---------------------------------------------------------------------------
-// SD helpers
-// ---------------------------------------------------------------------------
 String itemDir() { return "/item" + currentItem; }
 
 String framePath(int burst, int frame) {
@@ -417,18 +334,13 @@ String framePath(int burst, int frame) {
   return String(name);
 }
 
-// Next burst number = first N whose frame 00 doesn't exist yet.
-// Scanning the card (instead of keeping a counter in RAM) means a reboot or a
-// return to an earlier item never overwrites existing bursts.
+// First missing frame 00, so a reboot does not overwrite bursts.
 int nextBurstNumber() {
   int b = 0;
   while (SD.exists(framePath(b, 0))) b++;
   return b;
 }
 
-// ---------------------------------------------------------------------------
-// Capture
-// ---------------------------------------------------------------------------
 void captureBurst() {
   if (!sdReady) {
     Serial.println("ERR: SD card is not mounted");
@@ -440,10 +352,7 @@ void captureBurst() {
   }
   int burst = nextBurstNumber();
 
-  // Warm-up: the sensor runs auto-exposure and auto white balance continuously.
-  // When you bring a new item in front of it, the first frames are captured
-  // with settings tuned for the previous scene. Discarding a few lets them
-  // converge. This also flushes the stale frame sitting in the second buffer.
+  // Drop frames so auto-exposure settles and the spare buffer flushes.
   for (int i = 0; i < WARMUP_FRAMES; i++) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb) esp_camera_fb_return(fb);
@@ -455,8 +364,7 @@ void captureBurst() {
   int saved = 0;
 
   for (int i = 0; i < FRAMES_PER_BURST; i++) {
-    // Schedule against the burst start, not the previous frame, so slow SD
-    // writes don't accumulate and stretch the burst.
+    // Time from burst start so a slow SD write does not stretch later frames.
     uint32_t target = start + (uint32_t)i * FRAME_INTERVAL_MS;
     while ((int32_t)(millis() - target) < 0) delay(1);
 
@@ -470,7 +378,7 @@ void captureBurst() {
     File f = SD.open(path, FILE_WRITE);
     if (!f) {
       Serial.printf("  frame %d: could not open %s\n", i, path.c_str());
-      esp_camera_fb_return(fb);  // always give the buffer back, or the driver stalls
+      esp_camera_fb_return(fb);  // return the buffer or the driver stalls
       continue;
     }
     size_t written = f.write(fb->buf, fb->len);
@@ -511,19 +419,15 @@ void undoBurst() {
   }
   Serial.printf("Deleted burst %d of item %s (%d files)\n",
                 lastBurst, currentItem.c_str(), removed);
-  lastBurst = -1;  // only one level of undo, so you can't delete further by accident
+  lastBurst = -1;
 }
 
-// ---------------------------------------------------------------------------
-// Commands
-// ---------------------------------------------------------------------------
 void setItem(String id) {
   if (!sdReady) {
     Serial.println("ERR: SD card is not mounted");
     return;
   }
   id.trim();
-  // Require exactly 4 digits so filenames sort correctly and match the manifest.
   bool valid = id.length() == 4;
   for (unsigned i = 0; valid && i < id.length(); i++) {
     if (!isDigit(id[i])) valid = false;
@@ -623,9 +527,6 @@ void handleCommand(String line) {
   else Serial.printf("Unknown command: %s (try `help`)\n", line.c_str());
 }
 
-// ---------------------------------------------------------------------------
-// Arduino entry points
-// ---------------------------------------------------------------------------
 void linkStage(const char *stage) {
   char line[32];
   snprintf(line, sizeof(line), "STAGE %s", stage);
@@ -641,7 +542,7 @@ void sendHeartbeat() {
   lastHeartbeatMs = millis();
 }
 
-// Speak before anything that can brown out or hang, so a reboot is obvious.
+// Heartbeat before init so a brownout shows up as a restart.
 void bringupHeartbeats() {
   uint32_t start = millis();
   sendHeartbeat();
@@ -654,7 +555,6 @@ void bringupHeartbeats() {
 }
 
 void setup() {
-  // D6 at 9600 before any heartbeat. Claim D7 back after, for the button.
   linkBegin();
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.begin(LINK_BAUD);
@@ -711,8 +611,7 @@ void setup() {
 }
 
 void pollCaptureButton() {
-  // One press, one guess. The next guess waits until the button is released
-  // and pressed again, so holding it down does not repeat.
+  // One guess per press.
   bool down = digitalRead(BUTTON_PIN) == LOW;
   uint32_t now = millis();
   if (down == buttonIsDown) return;
@@ -727,8 +626,6 @@ void pollCaptureButton() {
 }
 
 void loop() {
-  // Non-blocking line reader: collect characters until a newline, then act.
-  // Reading this way (rather than Serial.readStringUntil) never stalls loop().
   pollCaptureButton();
 
   while (Serial.available()) {
@@ -743,8 +640,6 @@ void loop() {
     }
   }
 
-  // Heartbeats pause inside sortItem(). A failed setup leaves linkReady
-  // clear, so sorting never starts and the beat continues on its own.
   if ((uint32_t)(millis() - lastHeartbeatMs) >= LOOP_BEAT_MS) {
     sendHeartbeat();
   }
