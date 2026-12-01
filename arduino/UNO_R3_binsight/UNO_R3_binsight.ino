@@ -240,20 +240,28 @@ void printEscaped(const char *s, uint8_t n) {
   }
 }
 
-void showCode(char code) {
-  const char *word = "WAIT";
+void showWait() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("BinSightML");
+  lcd.setCursor(0, 1);
+  lcd.print("WAIT");
+}
+
+void showResult(char code, float confidence) {
+  const char *word = "UNKNOWN";
   if (code == 'R') word = "RECYCLE";
   else if (code == 'T') word = "TRASH";
   else if (code == 'C') word = "COMPOST";
   else if (code == 'S') word = "SPECIAL";
-  else if (code == '?') word = "?";
   lcd.clear();
   lcd.setCursor(0, 0);
+  lcd.print(code);
+  lcd.print(' ');
   lcd.print(word);
   lcd.setCursor(0, 1);
-  if (code == 'R' || code == 'T' || code == 'C' || code == 'S' || code == '?') {
-    lcd.print(code);
-  }
+  lcd.print("conf ");
+  lcd.print(confidence, 3);
 }
 
 void printSort(char code, const char *material, float confidence,
@@ -275,7 +283,7 @@ void printSort(char code, const char *material, float confidence,
   Serial.println(frames);
   Serial.print("ms/frame: ");
   Serial.println(msPerFrame);
-  showCode(code);
+  showResult(code, confidence);
   if (lid < 0) {
     Serial.println("lid: closed");
   } else {
@@ -386,7 +394,7 @@ void handleLine(char *line, bool truncated, uint8_t extra) {
     lastStage[copied] = '\0';
     Serial.print("# LINK ");
     Serial.println(line);
-    if (strcmp(name, "guess") == 0) showCode(0);
+    if (strcmp(name, "guess") == 0) showWait();
     return;
   }
   if (strcmp(line, "READY") == 0) {
@@ -556,7 +564,7 @@ void setup() {
   Serial.begin(9600);
   linkPort.begin(9600);
   lcd.begin(16, 2);
-  lcd.print("BinSight");
+  lcd.print("BinSightML");
   lcd.setCursor(0, 1);
   lcd.print("press button");
 

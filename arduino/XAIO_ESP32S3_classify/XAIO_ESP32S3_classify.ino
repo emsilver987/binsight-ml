@@ -719,6 +719,8 @@ void takeLinkChar(char c) {
 }
 
 void pollCaptureButton() {
+  // One press, one guess. The next guess waits until the button is released
+  // and pressed again, so holding it down does not repeat.
   bool down = digitalRead(BUTTON_PIN) == LOW;
   uint32_t now = millis();
   if (down == buttonIsDown) return;
@@ -728,6 +730,8 @@ void pollCaptureButton() {
   if (!down || !linkReady || !modelReady) return;
   linkSend("STAGE guess");
   sortItem();
+  buttonIsDown = digitalRead(BUTTON_PIN) == LOW;
+  buttonStableMs = millis();
 }
 
 void loop() {
