@@ -72,17 +72,17 @@ Time on the wire is `47 × 10 / 9600` seconds, which is 48.96 ms, reported here 
 
 ## Model, already measured
 
-These numbers are from the held-out test split of `runs/binsight_augmented`, not from the camera. The Uno's global RAM is the cell that still needs the IDE upload line from the Uno, not the XIAO.
+These numbers are from the held-out test split of `runs/binsight`, not from the camera. The Uno's global RAM is the cell that still needs the IDE upload line from the Uno, not the XIAO.
 
 | Metric | Value |
 | --- | --- |
-| Train / validation / test images | 2063 / 432 / 472 |
+| Train / validation / test images | 300 / 70 / 70 |
 | Input | 96×96, MobileNetV2 alpha 0.35, int8 on device |
-| Material macro F1 | 0.769 |
-| Stream macro F1 | 0.816 |
-| Recycle F1 (support 387) | 0.925 |
-| Trash F1 (support 69) | 0.671 |
-| Compost F1 (support 6) | 1.000 |
-| Special F1 (support 10) | 0.667 |
+| Material macro F1 | 0.714 |
+| Stream macro F1 | 0.837 |
+| Recycle F1 (support 40) | 0.838 |
+| Trash F1 (support 15) | 0.710 |
+| Compost F1 (support 5) | 1.000 |
+| Special F1 (support 10) | 0.800 |
 
 Compost and special have very few test images, so those two F1 scores are thin. Recycle is the stream with enough examples to trust.

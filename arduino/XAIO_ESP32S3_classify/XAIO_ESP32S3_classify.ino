@@ -14,16 +14,16 @@
  *   auto        keep classifying and send each decision to the Uno
  *   stop        pause that automatic classify loop
  *
- * Auto-sort is off until `auto`. The Uno can send guess, auto, or stop
- * into D7; every other line on that pin is ignored.
+ * Auto-sort is off until `auto`. A press of the D7 button is the same
+ * as typing `guess`.
  *   undo        delete the last burst you captured
  *   ls          list the files for the current item
  *   status      show current item, next burst number, free space
  *   help        show this list
  *
  * Uno link: D6 (TX, GPIO43) to Uno pin 8, grounds tied, 9600.
- * Commands arrive on D7 from Uno pin 9. Pin 9 is 5 V, so use a divider:
- * pin 9 -- 10k -- D7 -- 20k -- GND. Do not connect pin 9 straight to D7.
+ * The breadboard button is wired from XIAO D7 to ground. Pressing it
+ * runs one guess. D7 is not connected to the Uno.
  * Power the XIAO from its own USB-C. Do not tie Uno 5V or 3V3 to the XIAO.
  * USB Serial mirrors the same lines; it does not reach the Uno. The boot
  * ROM still dumps 115200 text on D6 before setup(), so the Uno's first
@@ -72,8 +72,8 @@ const int WARMUP_FRAMES = 4;        // discarded before each burst (see captureB
 const int JPEG_QUALITY = 10;        // 0-63, lower = better quality, bigger files
 const int SD_CS_PIN = 21;           // XIAO Sense microSD chip select
 const size_t kArenaBytes = 1024 * 1024;  // PSRAM working memory for the int8 model
-const int LINK_RX_PIN = 44;         // D7. Uno pin 9 only through a 10k/20k divider.
-const int LINK_TX_PIN = 43;         // D6 -> Uno pin 8 (RX).
+const int LINK_TX_PIN = 43;         // D6 -> Uno pin 8 (RX). UART TX only.
+const int BUTTON_PIN = 44;          // D7. Breadboard button to GND. Active low.
 const uint32_t LINK_BAUD = 9600;
 const uint32_t BRINGUP_MS = 8000;    // heartbeats before PSRAM, model, or camera
 const uint32_t BRINGUP_BEAT_MS = 500;
@@ -127,6 +127,8 @@ uint32_t lastSortMs = 0;
 char linkCmd[16];
 uint8_t linkCmdLen = 0;
 bool linkCmdOverflow = false;
+bool buttonIsDown = false;
+uint32_t buttonStableMs = 0;
 uint32_t heartbeatCount = 0;
 uint32_t lastHeartbeatMs = 0;
 tflite::MicroInterpreter *interpreter = nullptr;
@@ -649,7 +651,9 @@ void bringupHeartbeats() {
 void setup() {
   // D6 first. USB Serial is only the mirror, and the monitor may still be
   // reconnecting while the first heartbeats go out to the Uno.
-  Link.begin(LINK_BAUD, SERIAL_8N1, LINK_RX_PIN, LINK_TX_PIN);
+  // RX pin -1 leaves D7 free for the button. TX stays on D6.
+  Link.begin(LINK_BAUD, SERIAL_8N1, -1, LINK_TX_PIN);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.begin(LINK_BAUD);
   bringupHeartbeats();
 
@@ -714,9 +718,22 @@ void takeLinkChar(char c) {
   else linkCmdOverflow = true;
 }
 
+void pollCaptureButton() {
+  bool down = digitalRead(BUTTON_PIN) == LOW;
+  uint32_t now = millis();
+  if (down == buttonIsDown) return;
+  if ((uint32_t)(now - buttonStableMs) < 40) return;
+  buttonStableMs = now;
+  buttonIsDown = down;
+  if (!down || !linkReady || !modelReady) return;
+  linkSend("STAGE guess");
+  sortItem();
+}
+
 void loop() {
   // Non-blocking line reader: collect characters until a newline, then act.
   // Reading this way (rather than Serial.readStringUntil) never stalls loop().
+  pollCaptureButton();
   while (Link.available()) takeLinkChar((char)Link.read());
 
   while (Serial.available()) {

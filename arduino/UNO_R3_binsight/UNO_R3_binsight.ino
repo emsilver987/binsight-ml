@@ -30,9 +30,20 @@
  * Wire:
  *   XIAO D6  -> Uno pin 8 (camera RX)
  *   XIAO GND -> Uno GND
- *   Uno pin 9 -> 10k -> XIAO D7 -> 20k -> GND
+ *   Breadboard + rail -> Uno 5V, - rail -> Uno GND
+ *   LCD1602, 16-pin row, counted from the left:
+ *     1 VSS and 5 RW and 16 K -> - rail
+ *     2 VDD -> + rail
+ *     3 VO -> middle leg of the 10k potentiometer
+ *     4 RS -> pin 7,  6 E -> pin 6
+ *     11 D4 -> pin 5, 12 D5 -> pin 4, 13 D6 -> pin 3, 14 D7 -> pin 2
+ *     15 A -> 220 ohm -> + rail
+ *     pins 7 through 10 stay empty
+ *   Button left side (a10) -> - rail
+ *   Button right side (j10) -> XIAO D7
  *
- * Pin 9 is 5 V. Do not tie it straight to D7.
+ * D7 is a 3.3 V pin. The button only ties it to ground. Do not connect
+ * D7 to Uno 5V or to pin 9.
  * Board: Arduino Uno. Serial Monitor: 9600 baud, line ending Newline.
  *
  * Commands, typed in this monitor:
@@ -43,9 +54,11 @@
  */
 
 #include <EEPROM.h>
+#include <LiquidCrystal.h>
 #include <SoftwareSerial.h>
 
-SoftwareSerial linkPort(8, 9);  // RX pin 8 from XIAO D6, TX pin 9 to XIAO D7
+SoftwareSerial linkPort(8, 9);  // RX pin 8 from XIAO D6, TX pin 9 unused
+LiquidCrystal lcd(7, 6, 5, 4, 3, 2);  // RS, E, D4, D5, D6, D7
 
 const uint32_t STAT_MS = 1000;
 const uint32_t QUIET_MS = 20000;  // one sort blocks the link for several seconds
@@ -227,6 +240,22 @@ void printEscaped(const char *s, uint8_t n) {
   }
 }
 
+void showCode(char code) {
+  const char *word = "WAIT";
+  if (code == 'R') word = "RECYCLE";
+  else if (code == 'T') word = "TRASH";
+  else if (code == 'C') word = "COMPOST";
+  else if (code == 'S') word = "SPECIAL";
+  else if (code == '?') word = "?";
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(word);
+  lcd.setCursor(0, 1);
+  if (code == 'R' || code == 'T' || code == 'C' || code == 'S' || code == '?') {
+    lcd.print(code);
+  }
+}
+
 void printSort(char code, const char *material, float confidence,
                const char *display, int frames, unsigned long msPerFrame) {
   int lid = lidForCode(code);
@@ -246,6 +275,7 @@ void printSort(char code, const char *material, float confidence,
   Serial.println(frames);
   Serial.print("ms/frame: ");
   Serial.println(msPerFrame);
+  showCode(code);
   if (lid < 0) {
     Serial.println("lid: closed");
   } else {
@@ -356,6 +386,7 @@ void handleLine(char *line, bool truncated, uint8_t extra) {
     lastStage[copied] = '\0';
     Serial.print("# LINK ");
     Serial.println(line);
+    if (strcmp(name, "guess") == 0) showCode(0);
     return;
   }
   if (strcmp(line, "READY") == 0) {
@@ -524,6 +555,10 @@ void setup() {
   startVcc();
   Serial.begin(9600);
   linkPort.begin(9600);
+  lcd.begin(16, 2);
+  lcd.print("BinSight");
+  lcd.setCursor(0, 1);
+  lcd.print("press button");
 
   Serial.print("# BOOT rst=");
   Serial.print(resetCount);
