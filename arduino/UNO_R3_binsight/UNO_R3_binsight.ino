@@ -60,15 +60,13 @@
 SoftwareSerial linkPort(8, 9);  // RX pin 8 from XIAO D6, TX pin 9 unused
 LiquidCrystal lcd(7, 6, 5, 4, 3, 2);  // RS, E, D4, D5, D6, D7
 
-const uint32_t STAT_MS = 1000;
-const uint32_t QUIET_MS = 20000;  // one sort blocks the link for several seconds
-const uint8_t RING_CAP = 128;  // must be a power of two
+const uint32_t STAT_MS = 5000;
 const uint8_t LINE_Q = 4;
 const uint8_t EE_MAGIC = 0xB1;
 
 // Saved before the Arduino core clears RAM. Optiboot usually clears MCUSR
 // first, so flags= is often "none"; rst= in EEPROM is the counter that remains.
-uint8_t resetFlags __attribute__((section(".noinit")));
+uint8_t resetFlags __attribute__((section(".noinit"), used));
 
 void captureResetFlags() __attribute__((naked, used, section(".init3")));
 void captureResetFlags() {
@@ -95,17 +93,14 @@ char cmdBuf[16];
 uint8_t cmdLen = 0;
 
 char lastLine[24];
-uint8_t ring[RING_CAP];
-uint8_t ringHead = 0;
-uint8_t ringTail = 0;
 
 bool cameraReady = false;
+bool lcdIdle = true;
 char lastStage[16];
 uint16_t resetCount = 0;
 uint32_t byteCount = 0;
 uint32_t weirdBytes = 0;
 uint32_t lineCount = 0;
-uint32_t ringDrops = 0;
 uint32_t missedLines = 0;
 uint32_t lastByteMs = 0;
 uint32_t lastStatMs = 0;
@@ -163,41 +158,8 @@ void loadResetCount() {
   EEPROM.update(2, (uint8_t)(resetCount >> 8));
 }
 
-void printResetFlags() {
-  Serial.print(resetFlags, HEX);
-  if (resetFlags & _BV(PORF)) Serial.print(" POR");
-  if (resetFlags & _BV(EXTRF)) Serial.print(" EXT");
-  if (resetFlags & _BV(BORF)) Serial.print(" BOR");
-  if (resetFlags & _BV(WDRF)) Serial.print(" WDR");
-  if (resetFlags == 0) Serial.print(" none");
-}
-
 bool isText(uint8_t c) {
   return c == '\t' || (c >= 32 && c < 127);
-}
-
-uint8_t ringCount() {
-  return (uint8_t)((ringHead - ringTail) & (RING_CAP - 1));
-}
-
-void ringPush(uint8_t c) {
-  uint8_t next = (uint8_t)((ringHead + 1) & (RING_CAP - 1));
-  if (next == ringTail) {
-    ringDrops++;
-    return;
-  }
-  ring[ringHead] = c;
-  ringHead = next;
-}
-
-uint8_t ringPeek(uint8_t index) {
-  return ring[(ringTail + index) & (RING_CAP - 1)];
-}
-
-uint8_t ringPop() {
-  uint8_t c = ring[ringTail];
-  ringTail = (uint8_t)((ringTail + 1) & (RING_CAP - 1));
-  return c;
 }
 
 void pulseLed() {
@@ -241,6 +203,7 @@ void printEscaped(const char *s, uint8_t n) {
 }
 
 void showWait() {
+  lcdIdle = false;
   lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print("BinSightML");
@@ -249,6 +212,7 @@ void showWait() {
 }
 
 void showResult(char code, float confidence) {
+  lcdIdle = false;
   const char *word = "UNKNOWN";
   if (code == 'R') word = "RECYCLE";
   else if (code == 'T') word = "TRASH";
@@ -295,41 +259,18 @@ void printSort(char code, const char *material, float confidence,
 }
 
 void printStat() {
-  if (Serial.availableForWrite() < 56) return;
-  Serial.print("# STAT t=");
-  Serial.print(millis());
-  Serial.print(" rst=");
-  Serial.print(resetCount);
-  Serial.print(" Vcc=");
-  Serial.print(lastVcc);
-  Serial.print(" min=");
-  Serial.print(minVcc);
+  Serial.print("# t=");
+  Serial.print(millis() / 1000);
+  Serial.print("s lines=");
+  Serial.print(lineCount);
   Serial.print(" rx=");
   Serial.print(byteCount);
   Serial.print(" weird=");
   Serial.print(weirdBytes);
-  Serial.print(" lines=");
-  Serial.print(lineCount);
-  Serial.print(" drop=");
-  Serial.print(ringDrops);
-  Serial.print(" missed=");
-  Serial.print(missedLines);
-  Serial.print(" gap=");
-  if (byteCount == 0) Serial.print(-1);
-  else Serial.print(millis() - lastByteMs);
-  Serial.print(" ready=");
-  Serial.print(cameraReady ? 1 : 0);
-  Serial.print(" stage=");
-  Serial.print(lastStage[0] ? lastStage : "-");
   Serial.print(" tail=\"");
   printEscaped(lastLine, (uint8_t)strlen(lastLine));
-  Serial.print("\"");
-  if (byteCount == 0) Serial.print(" hint=no_bytes_on_pin8");
-  else if ((uint32_t)(millis() - lastByteMs) > QUIET_MS) Serial.print(" hint=bytes_then_silence");
-  else if (cameraReady) Serial.print(" hint=link_up");
-  else if (byteCount > 8 && weirdBytes * 4 > byteCount) Serial.print(" hint=mostly_garbage");
-  else Serial.print(" hint=receiving");
-  Serial.println();
+  Serial.print("\" ");
+  Serial.println(cameraReady ? "link" : "no-link");
 }
 
 void rememberLine(const char *line, uint8_t n) {
@@ -375,6 +316,10 @@ void handleLine(char *line, bool truncated, uint8_t extra) {
   }
   if (strncmp(line, "HB ", 3) == 0) {
     cameraReady = true;
+    if (lcdIdle) {
+      lcd.setCursor(0, 1);
+      lcd.print("linked, press  ");
+    }
     Serial.print("# LINK heartbeat ");
     Serial.println(line);
     return;
@@ -511,50 +456,10 @@ void drain() {
     byteCount++;
     lastByteMs = millis();
     if (c != '\n' && c != '\r' && !isText((uint8_t)c)) weirdBytes++;
-    ringPush((uint8_t)c);
     feedLine(c);
     pulseLed();
     sampleVcc();
   }
-}
-
-void printChunk() {
-  if (ringHead == ringTail) return;
-  if (Serial.availableForWrite() < 48) return;
-
-  uint8_t pendingBytes = ringCount();
-  if (pendingBytes > 8) pendingBytes = 8;
-  uint8_t first = ringPeek(0);
-  if (first == '\n' || first == '\r') {
-    ringPop();
-    return;
-  }
-  bool text = isText(first);
-  uint8_t take = 0;
-  while (take < pendingBytes) {
-    uint8_t c = ringPeek(take);
-    if (c == '\n' || c == '\r') break;
-    if (isText(c) != text) break;
-    take++;
-  }
-  if (take == 0) return;
-
-  Serial.print("# RX t=");
-  Serial.print(millis());
-  if (text) Serial.print(" \"");
-  else Serial.print(" HEX");
-  for (uint8_t i = 0; i < take; i++) {
-    uint8_t c = ringPop();
-    if (text) {
-      Serial.print((char)c);
-    } else {
-      Serial.print(' ');
-      if (c < 16) Serial.print('0');
-      Serial.print(c, HEX);
-    }
-  }
-  if (text) Serial.print('"');
-  Serial.println();
 }
 
 void setup() {
@@ -570,15 +475,9 @@ void setup() {
 
   Serial.print("# BOOT rst=");
   Serial.print(resetCount);
-  Serial.print(" flags=");
-  printResetFlags();
   Serial.print(" Vcc=");
   Serial.println(lastVcc);
-  Serial.println("# rst= climbs only on a real Uno reset");
-  Serial.println("# pass is a clean HB line after the boot garbage");
-  Serial.println("# camera bytes are on pin 8, typing stays on this monitor");
-  Serial.println("# type ping and expect # PONG");
-  Serial.println("# type guess for one classification, auto to repeat, stop to wait");
+  Serial.println("# pin 8 is the camera. ping, guess, auto, stop");
   lastStatMs = millis();
   memset(lastLine, 0, sizeof(lastLine));
   lastStage[0] = '\0';
@@ -590,17 +489,14 @@ void loop() {
   sampleVcc();
   serviceLed();
 
-  if (lineQCount > 0 && Serial.availableForWrite() >= 48) {
+  if (lineQCount > 0) {
     uint8_t slot = lineQTail;
     lineQTail = (uint8_t)((lineQTail + 1) % LINE_Q);
     lineQCount--;
     handleLine(lineQ[slot], lineQTrunc[slot], lineQExtra[slot]);
-  } else {
-    printChunk();
   }
 
-  if ((uint32_t)(millis() - lastStatMs) >= STAT_MS &&
-      Serial.availableForWrite() >= 56) {
+  if ((uint32_t)(millis() - lastStatMs) >= STAT_MS) {
     lastStatMs = millis();
     printStat();
   }

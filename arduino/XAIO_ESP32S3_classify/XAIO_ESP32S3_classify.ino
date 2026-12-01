@@ -25,9 +25,10 @@
  * The breadboard button is wired from XIAO D7 to ground. Pressing it
  * runs one guess. D7 is not connected to the Uno.
  * Power the XIAO from its own USB-C. Do not tie Uno 5V or 3V3 to the XIAO.
- * USB Serial mirrors the same lines; it does not reach the Uno. The boot
- * ROM still dumps 115200 text on D6 before setup(), so the Uno's first
- * bytes look like garbage. The pass is a clean HB line after that.
+ * USB Serial mirrors the same lines; it does not reach the Uno. D6 is
+ * the hardware UART at 9600. The boot ROM still dumps 115200 text on
+ * D6 before setup(), so the Uno's first bytes look like garbage. The
+ * pass is a clean HB line after that.
  *   HB <ms> <n>          every 500 ms for 8 s, then every 2 s
  *   STAGE psram | model | camera | sd | sd-none
  *   ERR <what>           init failed; heartbeats continue, sorting does not
@@ -56,6 +57,7 @@
 #include "SD.h"
 #include "SPI.h"
 #include <esp_heap_caps.h>
+#include "driver/uart.h"
 
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
@@ -72,7 +74,7 @@ const int WARMUP_FRAMES = 4;        // discarded before each burst (see captureB
 const int JPEG_QUALITY = 10;        // 0-63, lower = better quality, bigger files
 const int SD_CS_PIN = 21;           // XIAO Sense microSD chip select
 const size_t kArenaBytes = 1024 * 1024;  // PSRAM working memory for the int8 model
-const int LINK_TX_PIN = 43;         // D6 -> Uno pin 8 (RX). UART TX only.
+const int LINK_TX_PIN = 43;         // D6 -> Uno pin 8 (RX). UART0 TX at 9600.
 const int BUTTON_PIN = 44;          // D7. Breadboard button to GND. Active low.
 const uint32_t LINK_BAUD = 9600;
 const uint32_t BRINGUP_MS = 8000;    // heartbeats before PSRAM, model, or camera
@@ -80,8 +82,14 @@ const uint32_t BRINGUP_BEAT_MS = 500;
 const uint32_t LOOP_BEAT_MS = 2000;
 const uint32_t AUTO_GAP_MS = 3000;  // pause between automatic sorts
 
-// UART0 on GPIO43/44. USB Serial is a different port and never reaches the Uno.
+// Same port that delivered clean HB lines to the Uno. USB Serial is a
+// different port. setup() takes D7 back from this UART for the button.
 HardwareSerial Link(0);
+
+void linkBegin() {
+  Link.begin(LINK_BAUD, SERIAL_8N1, -1, LINK_TX_PIN);
+  uart_set_baudrate(UART_NUM_0, LINK_BAUD);
+}
 
 void linkSend(const char *line) {
   Link.println(line);
@@ -124,9 +132,6 @@ bool modelReady = false;
 bool linkReady = false;        // set after READY; failures keep heartbeating only
 bool autoSort = false;         // waits for guess; auto turns the loop on
 uint32_t lastSortMs = 0;
-char linkCmd[16];
-uint8_t linkCmdLen = 0;
-bool linkCmdOverflow = false;
 bool buttonIsDown = false;
 uint32_t buttonStableMs = 0;
 uint32_t heartbeatCount = 0;
@@ -649,10 +654,8 @@ void bringupHeartbeats() {
 }
 
 void setup() {
-  // D6 first. USB Serial is only the mirror, and the monitor may still be
-  // reconnecting while the first heartbeats go out to the Uno.
-  // RX pin -1 leaves D7 free for the button. TX stays on D6.
-  Link.begin(LINK_BAUD, SERIAL_8N1, -1, LINK_TX_PIN);
+  // D6 at 9600 before any heartbeat. Claim D7 back after, for the button.
+  linkBegin();
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.begin(LINK_BAUD);
   bringupHeartbeats();
@@ -679,6 +682,7 @@ void setup() {
     linkSend("ERR camera");
     return;
   }
+  uart_set_baudrate(UART_NUM_0, LINK_BAUD);
   linkStage("camera");
   Serial.println("Camera: OK (QVGA JPEG)");
 
@@ -694,28 +698,16 @@ void setup() {
 
   printHelp();
   printMetrics();
-  Serial.println("Uno link on D6 at 9600. Waiting for `guess` (`auto` repeats).");
+  uart_set_baudrate(UART_NUM_0, LINK_BAUD);
+  uint32_t linkBaud = 0;
+  uart_get_baudrate(UART_NUM_0, &linkBaud);
+  Serial.printf("Uno link on D6 is uart %lu. Waiting for `guess` (`auto` repeats).\n",
+                (unsigned long)linkBaud);
   linkSend("READY");
+  while (Serial.available()) Serial.read();
   linkReady = true;
   lastSortMs = millis();
   lastHeartbeatMs = millis();
-}
-
-void takeLinkChar(char c) {
-  if (c == '\n' || c == '\r') {
-    if (!linkCmdOverflow && linkCmdLen > 0) {
-      linkCmd[linkCmdLen] = '\0';
-      if (strcmp(linkCmd, "guess") == 0 || strcmp(linkCmd, "sort") == 0 ||
-          strcmp(linkCmd, "auto") == 0 || strcmp(linkCmd, "stop") == 0) {
-        handleCommand(String(linkCmd));
-      }
-    }
-    linkCmdLen = 0;
-    linkCmdOverflow = false;
-    return;
-  }
-  if (linkCmdLen < sizeof(linkCmd) - 1) linkCmd[linkCmdLen++] = c;
-  else linkCmdOverflow = true;
 }
 
 void pollCaptureButton() {
@@ -738,7 +730,6 @@ void loop() {
   // Non-blocking line reader: collect characters until a newline, then act.
   // Reading this way (rather than Serial.readStringUntil) never stalls loop().
   pollCaptureButton();
-  while (Link.available()) takeLinkChar((char)Link.read());
 
   while (Serial.available()) {
     char c = Serial.read();
@@ -758,7 +749,7 @@ void loop() {
     sendHeartbeat();
   }
 
-  if (linkReady && autoSort && modelReady && lineBuf.length() == 0 && linkCmdLen == 0 &&
+  if (linkReady && autoSort && modelReady && lineBuf.length() == 0 &&
       (uint32_t)(millis() - lastSortMs) >= AUTO_GAP_MS) {
     sortItem();
   }
